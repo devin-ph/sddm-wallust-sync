@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Install the login screen (docs/adr/0001). Run it once, with sudo:
+
+  sudo ./install [--uninstall] [--dry-run]
+
+It shows what it will do and asks before doing anything. Re-running it is safe: what is already
+in place is left as it is. It installs, for the user who ran sudo:
+
+  1. the SDDM theme "wallust"            -> /usr/share/sddm/themes/wallust (from sddm-theme/),
+                                            its theme.conf.user linking to /var/lib/sddm-theme/current/theme.conf
+  2. the validator                       -> /usr/local/libexec/wallust-sddm-sync (a root-owned copy)
+  3. the path and service units          -> /etc/systemd/system/wallust-sddm-sync.{path,service}, which watch
+                                            ~/.local/state/theme/sddm/checksum and publish into /var/lib/sddm-theme
+  4. the cursor, system-wide             -> /usr/share/icons/Bibata-Modern-Classic (the dotfiles' install-icons-and-cursor
+                                            --cursor-only, the same sha256-checked release as the desktop's;
+                                            skipped when the dotfiles' theme config is not installed)
+  5. SDDM's config                       -> /etc/sddm.conf.d/20-theme.conf: Current=wallust,
+                                            CursorTheme=Bibata-Modern-Classic, CursorSize=24
+  6. systemctl daemon-reload, enable --now wallust-sddm-sync.path, and one first sync of what
+     theme-update last staged.
+
+SDDM is not restarted (that would end the running session): the new login screen shows at the
+next logout. After that, every wallpaper change updates it with no root action.
+
+--uninstall removes all of it again (the cursor only if this tool installed it) and asks first.
+--dry-run only shows the plan. --destdir DIR installs under DIR without running systemctl or
+needing root (for tests).
+"""
+import argparse
+import filecmp
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO = Path(__file__).resolve().parent
+SOURCE = REPO
+# The desktop's cursor installer, from the dotfiles' theme config, under the desktop user's home.
+CURSOR_INSTALLER = Path('.config/theme/tools/install-icons-and-cursor')
+CURSOR_THEME, CURSOR_SIZE = 'Bibata-Modern-Classic', 24
+CURSOR_MARKER = '.installed-by-theme'
+SDDM_THEME = 'wallust'
+THEME_DIR = Path('/usr/share/sddm/themes') / SDDM_THEME
+VALIDATOR = Path('/usr/local/libexec/wallust-sddm-sync')
+UNITS = ('wallust-sddm-sync.path', 'wallust-sddm-sync.service')
+UNIT_DIR = Path('/etc/systemd/system')
+PUBLISHED = Path('/var/lib/sddm-theme')
+ICONS = Path('/usr/share/icons')
+SDDM_CONF = Path('/etc/sddm.conf.d/20-theme.conf')
+SDDM_SETTINGS = f"""# The login screen (sddm-wallust-sync's install). Do not edit here.
+[Theme]
+Current={SDDM_THEME}
+CursorTheme={CURSOR_THEME}
+CursorSize={CURSOR_SIZE}
+"""
+SAFE_PATH = re.compile(r'/[A-Za-z0-9._/-]+')
+
+
+class Plan:
+    def __init__(self, destdir):
+        self.destdir = destdir
+        self.steps = []
+
+    def path(self, absolute):
+        return absolute if self.destdir is None else self.destdir / absolute.relative_to('/')
+
+    def add(self, summary, action):
+        self.steps.append((summary, action))
+
+
+def same_tree(left, right):
+    if not right.is_dir() or right.is_symlink():
+        return False
+    comparison = filecmp.dircmp(left, right, ignore=['theme.conf.user'])
+    return (not comparison.left_only and not comparison.right_only and not comparison.diff_files
+            and not comparison.funny_files and all(
+                same_tree(left / name, right / name) for name in comparison.common_dirs))
+
+
+def write_file(path, content, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    handle = tempfile.NamedTemporaryFile(prefix=f'.{path.name}-', dir=path.parent, delete=False)
+    with handle:
+        handle.write(content)
+    os.chmod(handle.name, mode)
+    os.replace(handle.name, path)
+
+
+def install_theme(plan):
+    target = plan.path(THEME_DIR)
+    link = plan.path(PUBLISHED / 'current' / 'theme.conf') if plan.destdir else PUBLISHED / 'current' / 'theme.conf'
+    if same_tree(SOURCE / 'sddm-theme', target) and (target / 'theme.conf.user').is_symlink() \
+            and os.readlink(target / 'theme.conf.user') == str(link):
+        return None
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    staged = Path(tempfile.mkdtemp(prefix=f'.{SDDM_THEME}-', dir=target.parent))
+    try:
+        for source in sorted((SOURCE / 'sddm-theme').rglob('*')):
+            relative = source.relative_to(SOURCE / 'sddm-theme')
+            if source.is_dir():
+                (staged / relative).mkdir(mode=0o755)
+            else:
+                shutil.copyfile(source, staged / relative)
+                os.chmod(staged / relative, 0o644)
+        os.symlink(link, staged / 'theme.conf.user')
+        os.chmod(staged, 0o755)
+        if target.exists() or target.is_symlink():
+            old = target.with_name(f'.{SDDM_THEME}.old-{os.getpid()}')
+            os.rename(target, old)
+            os.rename(staged, target)
+            shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
+        else:
+            os.rename(staged, target)
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+    return 'installed'
+
+
+def install_copy(plan, source, absolute, mode):
+    target = plan.path(absolute)
+    content = source.read_bytes()
+    if target.is_file() and not target.is_symlink() and target.read_bytes() == content \
+            and (target.stat().st_mode & 0o7777) == mode:
+        return None
+    write_file(target, content, mode)
+    return 'installed'
+
+
+def unit_text(name, user):
+    text = (SOURCE / 'systemd' / name).read_text()
+    for key, value in {'@REPO@': str(REPO), '@USER@': user.pw_name, '@UID@': str(user.pw_uid),
+                       '@STAGING@': str(staging_dir(user))}.items():
+        text = text.replace(key, value)
+    return text
+
+
+def staging_dir(user):
+    return Path(user.pw_dir) / '.local/state/theme/sddm'
+
+
+def install_units(plan, user):
+    changed = False
+    for name in UNITS:
+        target = plan.path(UNIT_DIR / name)
+        text = unit_text(name, user).encode()
+        if target.is_file() and target.read_bytes() == text:
+            continue
+        write_file(target, text)
+        changed = True
+    return 'installed' if changed else None
+
+
+def install_cursor(plan, user):
+    icons = plan.path(ICONS)
+    installer = Path(user.pw_dir) / CURSOR_INSTALLER
+    if not installer.is_file():
+        return f'skipped: no {installer} (the dotfiles\' theme config); SDDM shows its default cursor'
+    archives = Path(pwd.getpwnam(os.environ.get('SUDO_USER') or pwd.getpwuid(os.getuid()).pw_name).pw_dir) \
+        / '.cache/theme-install'
+    command = [sys.executable, '-I', str(installer), '--cursor-only', '--icons-dir', str(icons)]
+    if (archives / f'{CURSOR_THEME}-v2.0.7.tar.xz').is_file():
+        command += ['--archives', str(archives)]
+    result = subprocess.run(command, capture_output=True, text=True)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode:
+        raise SystemExit(f'Cursor install failed: {output}')
+    return None if 'already installed' in output else 'installed'
+
+
+def install_sddm_conf(plan):
+    target = plan.path(SDDM_CONF)
+    if target.is_file() and target.read_text() == SDDM_SETTINGS:
+        return None
+    write_file(target, SDDM_SETTINGS.encode())
+    return 'installed'
+
+
+def systemctl(plan, *args):
+    if plan.destdir is not None:
+        return 'skipped (--destdir)'
+    result = subprocess.run(['systemctl', *args], capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit(f'systemctl {" ".join(args)} failed: {(result.stdout + result.stderr).strip()}')
+    return 'done'
+
+
+def first_sync(plan, user):
+    if plan.destdir is not None:
+        return 'skipped (--destdir)'
+    if not (staging_dir(user) / 'checksum').is_file():
+        return (f'nothing staged yet: run `theme-update --reload-only` as {user.pw_name} '
+                '(or change the wallpaper) and the path unit publishes it')
+    result = subprocess.run(['systemctl', 'start', UNITS[1]], capture_output=True, text=True)
+    if result.returncode:
+        return f'the first sync failed; see journalctl -u {UNITS[1]}'
+    return 'published' if (PUBLISHED / 'current' / 'theme.conf').is_file() else f'see journalctl -u {UNITS[1]}'
+
+
+def install_plan(plan, user):
+    plan.add(f'Install the SDDM theme "{SDDM_THEME}" in {plan.path(THEME_DIR)} (theme.conf.user -> '
+             f'{PUBLISHED}/current/theme.conf)', lambda: install_theme(plan))
+    plan.add(f'Install the validator as {plan.path(VALIDATOR)} (root-owned copy of '
+             f'{SOURCE / "wallust-sddm-sync"})', lambda: install_copy(plan, SOURCE / 'wallust-sddm-sync', VALIDATOR, 0o755))
+    plan.add(f'Install {" and ".join(UNITS)} in {plan.path(UNIT_DIR)}: watch {staging_dir(user)}/checksum, '
+             f'publish into {PUBLISHED}', lambda: install_units(plan, user))
+    plan.add(f'Install the cursor {CURSOR_THEME} in {plan.path(ICONS)} (install-icons-and-cursor --cursor-only, '
+             'sha256-checked)', lambda: install_cursor(plan, user))
+    plan.add(f'Write {plan.path(SDDM_CONF)}: Current={SDDM_THEME}, CursorTheme={CURSOR_THEME}, '
+             f'CursorSize={CURSOR_SIZE}', lambda: install_sddm_conf(plan))
+    plan.add('systemctl daemon-reload', lambda: systemctl(plan, 'daemon-reload'))
+    plan.add(f'systemctl enable --now {UNITS[0]}', lambda: systemctl(plan, 'enable', '--now', UNITS[0]))
+    plan.add(f'Publish what is staged now (systemctl start {UNITS[1]})', lambda: first_sync(plan, user))
+
+
+def remove(path):
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return 'removed'
+    if path.is_dir():
+        shutil.rmtree(path)
+        return 'removed'
+    return None
+
+
+def remove_cursor(plan):
+    target = plan.path(ICONS / CURSOR_THEME)
+    if not (target / CURSOR_MARKER).is_file():
+        return None if not target.exists() else 'kept (not installed by install-icons-and-cursor)'
+    return remove(target)
+
+
+def uninstall_plan(plan):
+    plan.add(f'systemctl disable --now {UNITS[0]}', lambda: systemctl(plan, 'disable', '--now', UNITS[0])
+             if plan.path(UNIT_DIR / UNITS[0]).exists() else None)
+    plan.add(f'Remove {plan.path(SDDM_CONF)} (SDDM falls back to its default theme and cursor)',
+             lambda: remove(plan.path(SDDM_CONF)))
+    for name in UNITS:
+        plan.add(f'Remove {plan.path(UNIT_DIR / name)}', lambda name=name: remove(plan.path(UNIT_DIR / name)))
+    plan.add('systemctl daemon-reload', lambda: systemctl(plan, 'daemon-reload'))
+    plan.add(f'Remove {plan.path(VALIDATOR)}', lambda: remove(plan.path(VALIDATOR)))
+    plan.add(f'Remove {plan.path(THEME_DIR)}', lambda: remove(plan.path(THEME_DIR)))
+    plan.add(f'Remove {plan.path(PUBLISHED)} (the published login screens)', lambda: remove(plan.path(PUBLISHED)))
+    plan.add(f'Remove {plan.path(ICONS / CURSOR_THEME)} if install-icons-and-cursor installed it',
+             lambda: remove_cursor(plan))
+
+
+def target_user(name):
+    name = name or os.environ.get('SUDO_USER')
+    if not name or name == 'root':
+        raise SystemExit('Run this with sudo from the desktop user\'s account (or pass --user NAME)')
+    try:
+        user = pwd.getpwnam(name)
+    except KeyError:
+        raise SystemExit(f'No user {name!r}') from None
+    if user.pw_uid == 0:
+        raise SystemExit('The login screen follows a desktop user, not root')
+    if not SAFE_PATH.fullmatch(str(staging_dir(user))):
+        raise SystemExit(f'{staging_dir(user)} has characters a unit file cannot hold safely')
+    return user
+
+
+def confirm():
+    try:
+        with open('/dev/tty') as tty:
+            print('Proceed? [y/N] ', end='', flush=True)
+            answer = tty.readline()
+    except OSError:
+        print('Proceed? [y/N] ', end='', flush=True)
+        answer = sys.stdin.readline()
+    return answer.strip().lower() in ('y', 'yes')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--uninstall', action='store_true', help='remove everything this installs')
+    parser.add_argument('--dry-run', action='store_true', help='show the plan and stop')
+    parser.add_argument('--destdir', type=Path, help='install under this root, without systemctl (tests)')
+    parser.add_argument('--user', help='the desktop user (default: the one who ran sudo)')
+    parser.add_argument('--no-tty', action='store_true', help='read the confirmation from stdin (tests)')
+    args = parser.parse_args()
+    if args.destdir is None and not args.dry_run and os.geteuid() != 0:
+        raise SystemExit('Run it with sudo: sudo ' + str(Path(__file__).resolve()))
+    user = target_user(args.user or (pwd.getpwuid(os.getuid()).pw_name if args.destdir or args.dry_run and
+                                     os.geteuid() else None))
+    plan = Plan(args.destdir.resolve() if args.destdir else None)
+    uninstall_plan(plan) if args.uninstall else install_plan(plan, user)
+    what = 'uninstall' if args.uninstall else 'install'
+    print(f'This will {what} the login screen for {user.pw_name} (uid {user.pw_uid}):')
+    for number, (summary, _) in enumerate(plan.steps, 1):
+        print(f'  {number}. {summary}')
+    if args.dry_run:
+        return 0
+    if not (confirm_stdin() if args.no_tty else confirm()):
+        print('Nothing changed.')
+        return 1
+    for number, (summary, action) in enumerate(plan.steps, 1):
+        result = action()
+        print(f'  {number}. {result or "already in place"}')
+    if not args.uninstall:
+        print(f"""
+Done. The new login screen shows at the next logout (SDDM was not restarted). Checks:
+  systemctl status {UNITS[0]}          # active (waiting)
+  ls -l {PUBLISHED}/current/            # background.jpg and theme.conf of the last wallpaper
+  journalctl -u {UNITS[1]} -n 20       # one "Published ..." per wallpaper change
+  {REPO}/preview --out /tmp/login.png   # test mode, as the user""")
+    return 0
+
+
+def confirm_stdin():
+    print('Proceed? [y/N] ', end='', flush=True)
+    return sys.stdin.readline().strip().lower() in ('y', 'yes')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,288 @@
+#!/usr/bin/python3 -I
+"""Publish the staged login screen for the SDDM greeter, after validating it (docs/adr/0001).
+
+  wallust-sddm-sync --source STAGING --dest DIR --owner UID
+
+Runs as root from wallust-sddm-sync.service, started by wallust-sddm-sync.path whenever the
+desktop user's theme-update stages a new login screen (its post phase writes
+STAGING/{background.jpg, theme.conf, checksum}, the checksum last). Installed as
+/usr/local/libexec/wallust-sddm-sync by ./install; this copy in the repo is the source, never
+what root runs.
+
+Everything in STAGING is untrusted. It is accepted only if:
+  - STAGING is a directory (not a link) owned by UID and writable by no one else, and each file
+    is a regular file (not a link, FIFO or hard link) owned by UID;
+  - each file is within its size limit (checksum 1 KiB, theme.conf 4 KiB, background.jpg 8 MiB);
+  - checksum lists exactly the sha256 of background.jpg and theme.conf, and they match;
+  - theme.conf is exactly "[General]" then KEY=#rrggbb for each of the lock screen's roles;
+  - background.jpg is a baseline or progressive JPEG (structure checked without decoding it)
+    of 16x16 to 7680x4320 pixels.
+Anything else is rejected and the previous login screen stays as it is (exit 1).
+
+A valid staging becomes an immutable generation DEST/gen-<digest>/ (background.jpg and a
+theme.conf written here from the validated values, never copied), and the link DEST/current
+is then switched to it atomically. The greeter's theme reads DEST/current/theme.conf (its
+theme.conf.user links there), which names its generation's background by full path, so a
+greeter that read the previous generation's theme.conf still finds that background: the
+previous generation is kept, older ones are removed. Nothing changes when the staging is the
+one already published (exit 0).
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import tempfile
+
+ROLES = ('background', 'surface', 'foreground', 'foreground_muted', 'accent', 'accent_alt',
+         'border_active', 'error')
+LIMITS = {'checksum': 1024, 'theme.conf': 4096, 'background.jpg': 8 * 1024 * 1024}
+CONTENT = ('background.jpg', 'theme.conf')
+MIN_SIDE, MAX_WIDTH, MAX_HEIGHT = 16, 7680, 4320
+# Frame types Qt's JPEG reader handles: baseline, extended sequential, progressive (Huffman).
+SOF_MARKERS = {0xC0, 0xC1, 0xC2}
+OTHER_SOF = {0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+CURRENT = 'current'
+GENERATION = re.compile(r'gen-[0-9a-f]{16}')
+# Restaged while we ran: run again, a few times at most (the path unit may not fire for a
+# change made while this service is still active).
+ROUNDS = 5
+
+
+class Rejected(Exception):
+    pass
+
+
+def read_staged(directory, name, owner):
+    """The bytes of STAGING/name, opened without following links, if it is a regular file of
+    the owner within its limit."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOCTTY
+    try:
+        descriptor = os.open(name, flags, dir_fd=directory)
+    except FileNotFoundError:
+        raise Rejected(f'{name} is missing') from None
+    except OSError as error:
+        raise Rejected(f'{name} cannot be opened ({error.strerror}; a link?)') from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise Rejected(f'{name} is not a regular file')
+        if info.st_uid != owner:
+            raise Rejected(f'{name} is not owned by uid {owner}')
+        if info.st_nlink != 1:
+            raise Rejected(f'{name} has other hard links')
+        limit = LIMITS[name]
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(descriptor, min(65536, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > limit:
+            raise Rejected(f'{name} is larger than {limit} bytes')
+        return b''.join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def parse_checksum(data):
+    try:
+        text = data.decode('ascii')
+    except UnicodeDecodeError:
+        raise Rejected('checksum is not ASCII') from None
+    digests = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r'([0-9a-f]{64})  (background\.jpg|theme\.conf)', line)
+        if not match or match.group(2) in digests:
+            raise Rejected(f'checksum has an unexpected line {line[:80]!r}')
+        digests[match.group(2)] = match.group(1)
+    if not text.endswith('\n') or set(digests) != set(CONTENT):
+        raise Rejected('checksum does not list exactly background.jpg and theme.conf')
+    return digests
+
+
+def parse_colours(data):
+    try:
+        lines = data.decode('ascii').split('\n')
+    except UnicodeDecodeError:
+        raise Rejected('theme.conf is not ASCII') from None
+    if lines[-1] != '' or lines[0] != '[General]':
+        raise Rejected('theme.conf is not "[General]" followed by KEY=#rrggbb lines')
+    colours = {}
+    for line in lines[1:-1]:
+        match = re.fullmatch(r'([a-z_]+)=(#[0-9a-f]{6})', line)
+        if not match:
+            raise Rejected(f'theme.conf has a malformed line {line[:80]!r}')
+        key, value = match.groups()
+        if key not in ROLES or key in colours:
+            raise Rejected(f'theme.conf has an unknown or repeated key {key!r}')
+        colours[key] = value
+    missing = [role for role in ROLES if role not in colours]
+    if missing:
+        raise Rejected(f'theme.conf lacks {", ".join(missing)}')
+    return colours
+
+
+def jpeg_size(data):
+    """(width, height) of a JPEG, from its frame header; walks the marker segments up to the
+    scan without decoding anything."""
+    if data[:3] != b'\xff\xd8\xff':
+        raise Rejected('background.jpg is not a JPEG')
+    if not data.endswith(b'\xff\xd9'):
+        raise Rejected('background.jpg is truncated (no end-of-image marker)')
+    position, size = 2, None
+    while True:
+        if position + 4 > len(data) or data[position] != 0xFF:
+            raise Rejected('background.jpg has a malformed segment')
+        marker = data[position + 1]
+        if marker == 0xFF:          # fill byte
+            position += 1
+            continue
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            position += 2
+            continue
+        if marker in (0xD8, 0xD9):
+            raise Rejected('background.jpg has a misplaced start/end marker')
+        length = int.from_bytes(data[position + 2:position + 4], 'big')
+        if length < 2 or position + 2 + length > len(data):
+            raise Rejected('background.jpg has a malformed segment length')
+        body = data[position + 4:position + 2 + length]
+        if marker in SOF_MARKERS:
+            if size is not None or len(body) < 6:
+                raise Rejected('background.jpg has a malformed frame header')
+            height, width, components = (int.from_bytes(body[1:3], 'big'), int.from_bytes(body[3:5], 'big'),
+                                         body[5])
+            if body[0] != 8 or components not in (1, 3) or len(body) != 6 + 3 * components:
+                raise Rejected('background.jpg is not an 8-bit greyscale or colour JPEG')
+            size = (width, height)
+        elif marker in OTHER_SOF:
+            raise Rejected('background.jpg uses an unsupported JPEG coding')
+        elif marker == 0xDA:        # start of scan: entropy-coded data follows
+            break
+        position += 2 + length
+    if size is None:
+        raise Rejected('background.jpg has no frame header before its scan')
+    width, height = size
+    if not (MIN_SIDE <= width <= MAX_WIDTH and MIN_SIDE <= height <= MAX_HEIGHT):
+        raise Rejected(f'background.jpg is {width}x{height}, outside {MIN_SIDE}x{MIN_SIDE}..'
+                       f'{MAX_WIDTH}x{MAX_HEIGHT}')
+    return size
+
+
+def read_staging(source, owner):
+    """Validate the staging; returns (checksum bytes, background bytes, colours)."""
+    try:
+        directory = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise Rejected(f'{source} cannot be opened as a directory ({error.strerror}; a link?)') from None
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != owner or info.st_mode & 0o022:
+            raise Rejected(f'{source} is not owned by uid {owner} or is writable by others')
+        try:
+            checksum = read_staged(directory, 'checksum', owner)
+        except Rejected as error:
+            if 'missing' in str(error):
+                return None
+            raise
+        digests = parse_checksum(checksum)
+        contents = {name: read_staged(directory, name, owner) for name in CONTENT}
+    finally:
+        os.close(directory)
+    for name, content in contents.items():
+        if hashlib.sha256(content).hexdigest() != digests[name]:
+            raise Rejected(f'{name} does not match its checksum (still being staged?)')
+    jpeg_size(contents['background.jpg'])
+    return checksum, contents['background.jpg'], parse_colours(contents['theme.conf'])
+
+
+def greeter_conf(generation, colours):
+    """The theme.conf the greeter reads (SDDM's ThemeConfig, QSettings INI: values quoted)."""
+    lines = ['# Published by wallust-sddm-sync from the validated staging; do not edit.', '[General]',
+             f'wallpaper="{generation / "background.jpg"}"']
+    lines += [f'{role}="{colours[role]}"' for role in ROLES]
+    return ('\n'.join(lines) + '\n').encode()
+
+
+def write_file(path, content):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    with os.fdopen(descriptor, 'wb') as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(path, 0o644)
+
+
+def publish(dest, checksum, background, colours):
+    """Make the generation for this staging current; returns its name, or None if it already was."""
+    name = 'gen-' + hashlib.sha256(checksum).hexdigest()[:16]
+    current = dest / CURRENT
+    previous = os.readlink(current) if current.is_symlink() else None
+    if previous == name and (dest / name / 'theme.conf').is_file():
+        return None
+    if not (dest / name).is_dir():
+        staged = Path(tempfile.mkdtemp(prefix='.gen-', dir=dest))
+        try:
+            write_file(staged / 'background.jpg', background)
+            write_file(staged / 'theme.conf', greeter_conf(dest / name, colours))
+            os.chmod(staged, 0o755)
+            os.rename(staged, dest / name)
+        except BaseException:
+            shutil.rmtree(staged, ignore_errors=True)
+            raise
+    link = dest / f'.current-{os.getpid()}'
+    link.unlink(missing_ok=True)
+    os.symlink(name, link)
+    os.replace(link, current)
+    keep = {name, previous}
+    for entry in dest.iterdir():
+        stale = ((GENERATION.fullmatch(entry.name) and entry.name not in keep)
+                 or entry.name.startswith(('.gen-', '.current-')) and entry.name != link.name)
+        if stale and not entry.is_symlink() and entry.is_dir():
+            shutil.rmtree(entry)
+        elif stale:
+            entry.unlink()
+    return name
+
+
+def prepare_dest(dest):
+    dest.mkdir(mode=0o755, parents=True, exist_ok=True)
+    info = dest.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise SystemExit(f'{dest} must be a directory owned by uid {os.geteuid()} and writable by no one else')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--source', type=Path, required=True, help='the user\'s staging directory')
+    parser.add_argument('--dest', type=Path, required=True, help='where the greeter reads generations')
+    parser.add_argument('--owner', type=int, required=True, help='uid that must own the staging')
+    args = parser.parse_args()
+    os.umask(0o022)
+    prepare_dest(args.dest)
+    done = None
+    for _ in range(ROUNDS):
+        try:
+            staging = read_staging(args.source, args.owner)
+        except Rejected as error:
+            print(f'Rejected the staged login screen: {error}; the previous login screen is kept', file=sys.stderr)
+            return 1
+        if staging is None:
+            print(f'Nothing staged in {args.source}; the login screen is unchanged')
+            return 0
+        if staging[0] == done:
+            return 0
+        name = publish(args.dest, *staging)
+        print(f'Published {args.dest / name}' if name else 'The staged login screen is already published')
+        done = staging[0]
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

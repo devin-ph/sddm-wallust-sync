@@ -1,0 +1,45 @@
+# Installed by @REPO@/install (docs/adr/0001); do not edit here.
+# Validates @USER@'s staged login screen and publishes it as a generation in /var/lib/sddm-theme,
+# which the SDDM theme "wallust" reads. Root only for reading the user's 0700 state
+# (CAP_DAC_READ_SEARCH) and writing its own state directory; everything else is locked away.
+[Unit]
+Description=Publish @USER@'s staged login screen for SDDM
+Documentation=file://@REPO@/docs/adr/0001-login-screen-synced-by-root-path-unit.md
+# Rapid wallpaper changes must never hit a start limit (it would also stop the path unit).
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/wallust-sddm-sync --source @STAGING@ --dest /var/lib/sddm-theme --owner @UID@
+StateDirectory=sddm-theme
+StateDirectoryMode=0755
+UMask=0022
+TimeoutStartSec=30
+MemoryMax=256M
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+DevicePolicy=closed

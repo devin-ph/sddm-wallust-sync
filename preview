@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Render the login screen with SDDM's own greeter in test mode and save a screenshot.
+
+  ./preview [--theme DIR] [--out PNG] [--size WxH] [--wait SECONDS]
+
+Runs `sddm-greeter-qt6 --test-mode --theme DIR` on Qt's VNC platform, off screen: nothing
+appears on the desktop, and the greeter listens only inside a private network namespace
+(an unprivileged user + network namespace with just loopback), where this script reads one
+frame over VNC and writes it as a PNG. The greeter's own output (QML warnings) is printed.
+
+--theme defaults to the installed theme, /usr/share/sddm/themes/wallust, which shows the
+generation wallust-sddm-sync last published. Exit status: 0 with a screenshot, 1 otherwise,
+2 when the greeter printed QML errors (the screenshot is still written).
+"""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+GREETER = '/usr/bin/sddm-greeter-qt6'
+PORT = 5900
+SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8913, 0x8914, 0x1
+QML_ERRORS = re.compile(r'(?im)^.*(\.qml:\d+|ReferenceError|TypeError|module .* is not installed|'
+                        r'is not a type|Cannot assign).*$')
+
+
+def private_network():
+    """Enter a new user and network namespace (uid and gid mapped to themselves) and bring its
+    loopback up, so whatever listens from here on is reachable only from this process tree."""
+    uid, gid = os.getuid(), os.getgid()
+    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+    Path('/proc/self/setgroups').write_text('deny')
+    Path('/proc/self/uid_map').write_text(f'{uid} {uid} 1')
+    Path('/proc/self/gid_map').write_text(f'{gid} {gid} 1')
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as handle:
+        request = struct.pack('16sH14x', b'lo', 0)
+        flags = struct.unpack('16sH14x', fcntl.ioctl(handle, SIOCGIFFLAGS, request))[1]
+        fcntl.ioctl(handle, SIOCSIFFLAGS, struct.pack('16sH14x', b'lo', flags | IFF_UP))
+
+
+def receive(channel, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = channel.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError('the greeter closed the VNC connection')
+        data.extend(chunk)
+    return bytes(data)
+
+
+def grab(port, timeout):
+    """One full frame from an RFB (VNC) server without authentication: (width, height, RGB bytes)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            channel = socket.create_connection(('127.0.0.1', port), timeout=5)
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+    with channel:
+        version = receive(channel, 12)
+        if not version.startswith(b'RFB 003.'):
+            raise ConnectionError(f'not a VNC server ({version!r})')
+        minor = min(int(version[8:11]), 8)
+        channel.sendall(b'RFB 003.%03d\n' % minor)
+        if minor >= 7:
+            count = receive(channel, 1)[0]
+            if 1 not in receive(channel, count):
+                raise ConnectionError('the VNC server wants authentication')
+            channel.sendall(b'\x01')
+            if minor >= 8 and struct.unpack('>I', receive(channel, 4))[0]:
+                raise ConnectionError('VNC security handshake failed')
+        elif struct.unpack('>I', receive(channel, 4))[0] != 1:
+            raise ConnectionError('the VNC server wants authentication')
+        channel.sendall(b'\x01')                                   # ClientInit: shared
+        width, height = struct.unpack('>HH', receive(channel, 4))
+        receive(channel, 16)
+        receive(channel, struct.unpack('>I', receive(channel, 4))[0])
+        # 32 bpp, depth 24, little endian, true colour, 8 bits per channel at 16/8/0.
+        channel.sendall(struct.pack('>B3xBBBBHHHBBB3x', 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+        channel.sendall(struct.pack('>BxHi', 2, 1, 0))           # SetEncodings: raw
+        channel.sendall(struct.pack('>BBHHHH', 3, 0, 0, 0, width, height))
+        frame = bytearray(width * height * 4)
+        covered = 0
+        while covered < width * height:
+            kind = receive(channel, 1)[0]
+            if kind == 0:
+                rectangles = struct.unpack('>xH', receive(channel, 3))[0]
+                for _ in range(rectangles):
+                    x, y, w, h, encoding = struct.unpack('>HHHHi', receive(channel, 12))
+                    if encoding != 0:
+                        raise ConnectionError(f'unexpected VNC encoding {encoding}')
+                    data = receive(channel, w * h * 4)
+                    for row in range(h):
+                        start = ((y + row) * width + x) * 4
+                        frame[start:start + w * 4] = data[row * w * 4:(row + 1) * w * 4]
+                    covered += w * h
+            elif kind == 2:
+                continue
+            elif kind == 3:
+                receive(channel, 3)
+                receive(channel, struct.unpack('>I', receive(channel, 4))[0])
+            else:
+                raise ConnectionError(f'unexpected VNC message {kind}')
+    rgb = bytearray(width * height * 3)
+    rgb[0::3], rgb[1::3], rgb[2::3] = frame[2::4], frame[1::4], frame[0::4]
+    return width, height, bytes(rgb)
+
+
+def write_png(path, width, height, rgb):
+    import zlib
+    rows = b''.join(b'\x00' + rgb[y * width * 3:(y + 1) * width * 3] for y in range(height))
+
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+           + chunk(b'IDAT', zlib.compress(rows, 6)) + chunk(b'IEND', b''))
+    path.write_bytes(png)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--theme', type=Path, default=Path('/usr/share/sddm/themes/wallust'))
+    parser.add_argument('--out', type=Path, default=Path('login-screen-preview.png'))
+    parser.add_argument('--size', default='1920x1080')
+    parser.add_argument('--wait', type=float, default=1.2, help='seconds to let the theme load and fade in')
+    args = parser.parse_args()
+    if not re.fullmatch(r'\d+x\d+', args.size):
+        parser.error('--size is WIDTHxHEIGHT')
+    if not (args.theme / 'metadata.desktop').is_file():
+        print(f'{args.theme} is not an SDDM theme', file=sys.stderr)
+        return 1
+    out = args.out.resolve()
+    private_network()
+    with tempfile.TemporaryDirectory(prefix='login-screen-preview-') as runtime:
+        os.chmod(runtime, 0o700)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(('WAYLAND_', 'QT_', 'DISPLAY', 'XDG_SESSION'))}
+        env.update(QT_QPA_PLATFORM=f'vnc:size={args.size}:port={PORT}', XDG_RUNTIME_DIR=runtime,
+                   DBUS_SESSION_BUS_ADDRESS=f'unix:path={runtime}/no-bus')
+        log = Path(runtime) / 'greeter.log'
+        with log.open('w') as output:
+            greeter = subprocess.Popen([GREETER, '--test-mode', '--theme', str(args.theme.resolve())],
+                                       env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+        try:
+            time.sleep(args.wait)
+            if greeter.poll() is not None:
+                raise RuntimeError(f'the greeter exited ({greeter.returncode})')
+            width, height, rgb = grab(PORT, timeout=10)
+        except (OSError, RuntimeError) as error:
+            print(f'No screenshot: {error}', file=sys.stderr)
+            print(log.read_text(), file=sys.stderr)
+            return 1
+        finally:
+            greeter.terminate()
+            try:
+                greeter.wait(5)
+            except subprocess.TimeoutExpired:
+                greeter.kill()
+        write_png(out, width, height, rgb)
+        text = log.read_text()
+    if text.strip():
+        print(text.rstrip())
+    print(f'Wrote {out} ({width}x{height})')
+    return 2 if QML_ERRORS.search(text) else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

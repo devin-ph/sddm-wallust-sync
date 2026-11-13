@@ -1,0 +1,13 @@
+# Installed by @REPO@/install (docs/adr/0001); do not edit here.
+# theme-update's post phase writes the staging's checksum last, after the background and the
+# colours, so a change of the checksum means a complete new staging to validate and publish.
+[Unit]
+Description=Watch @USER@'s staged login screen (theme-update post phase)
+Documentation=file://@REPO@/docs/adr/0001-login-screen-synced-by-root-path-unit.md
+
+[Path]
+PathChanged=@STAGING@/checksum
+Unit=wallust-sddm-sync.service
+
+[Install]
+WantedBy=multi-user.target
