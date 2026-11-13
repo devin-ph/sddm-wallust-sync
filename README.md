@@ -2,6 +2,8 @@
 
 An SDDM login screen that follows the desktop's wallpaper. The greeter shows the last wallpaper the desktop activated, blurred like the lock screen, with the lock screen's clock, date, password field and colours.
 
+![The login screen over the Lofoten sample wallpaper](docs/screenshot.jpg)
+
 It is the system half of the login screen in [dotfiles](https://github.com/devin-ph/dotfiles): there, `theme-update` stages each new login screen in the user's state, and this repo publishes it where the greeter can read it. Every wallpaper change updates the login screen with no root action.
 
 ## How it works
